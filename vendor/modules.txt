@@ -1161,7 +1161,7 @@ k8s.io/utils/lru
 k8s.io/utils/net
 k8s.io/utils/ptr
 k8s.io/utils/trace
-# knative.dev/hack v0.0.0-20260428014158-b2a37f1b6e7b
+# knative.dev/hack v0.0.0-20261120143359-8705cd5af80b
 ## explicit; go 1.24
 knative.dev/hack
 # knative.dev/networking v0.0.0-20260727162500-c7a7b772cac9
@@ -1206,7 +1206,7 @@ knative.dev/networking/test/test_images/runtime/handlers
 knative.dev/networking/test/test_images/timeout
 knative.dev/networking/test/test_images/wsserver
 knative.dev/networking/test/types
-# knative.dev/pkg v0.0.0-20260727151759-521cb33b33dd
+# knative.dev/pkg v0.0.0-20261129230913-98159d534557
 ## explicit; go 1.25.0
 knative.dev/pkg/apis
 knative.dev/pkg/apis/duck
