@@ -25,8 +25,8 @@ require (
 	k8s.io/code-generator v0.36.6
 	k8s.io/utils v0.0.0-20260210185600-b8788abfbbc2
 	knative.dev/hack v0.0.0-20261126142104-562bef61fc20
-	knative.dev/networking v0.0.0-20261127131809-ee53f45ee244
-	knative.dev/pkg v0.0.0-20261127102215-b69fc46e9c17
+	knative.dev/networking v0.0.0-20261130011615-7a61f29f5033
+	knative.dev/pkg v0.0.0-20261128164606-138f16908f04
 )
 
 require (
