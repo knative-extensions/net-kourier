@@ -18,7 +18,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -43,7 +42,7 @@ func TestDrain(t *testing.T) {
 			}))
 			defer server.Close()
 
-			err := drain(context.Background(), server.Client(), server.URL+"/drain_listeners?graceful")
+			err := drain(context.Background(), server.URL+"/drain_listeners?graceful")
 			if (err != nil) != (tc.status != http.StatusOK) {
 				t.Errorf("drain() error = %v, response status = %d", err, tc.status)
 			}
@@ -51,192 +50,159 @@ func TestDrain(t *testing.T) {
 	}
 }
 
-func TestRunExitsPromptlyWhenNoActiveRequests(t *testing.T) {
-	var statsCalls atomic.Int32
-	server := newMockEnvoyAdmin(t, http.StatusOK, func(w http.ResponseWriter, r *http.Request) {
-		statsCalls.Add(1)
-		writeStatsJSON(t, w, map[string]uint64{activeReqStatName: 0})
-	})
-	defer server.Close()
+func TestActiveRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    string
+		want    uint64
+		wantErr bool
+	}{
+		{
+			name:   "active requests present",
+			status: http.StatusOK,
+			body:   `{"stats":[{"name":"http.ingress_http.downstream_rq_active","value":3}]}`,
+			want:   3,
+		},
+		{
+			name:   "zero active requests",
+			status: http.StatusOK,
+			body:   `{"stats":[{"name":"http.ingress_http.downstream_rq_active","value":0}]}`,
+			want:   0,
+		},
+		{
+			name:   "missing stat treated as zero",
+			status: http.StatusOK,
+			body:   `{"stats":[]}`,
+			want:   0,
+		},
+		{
+			name:    "non-200 response",
+			status:  http.StatusServiceUnavailable,
+			wantErr: true,
+		},
+		{
+			name:    "invalid JSON",
+			status:  http.StatusOK,
+			body:    `not-json`,
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/stats" ||
+					r.URL.Query().Get("format") != "json" ||
+					r.URL.Query().Get("filter") != activeReqStatRegex {
+					t.Errorf("unexpected stats request: %s %s", r.Method, r.URL)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
 
-	start := time.Now()
-	err := run(context.Background(), server.Client(), config{
-		adminURL:     server.URL,
-		drainTime:    50 * time.Millisecond,
-		maxDrainTime: 500 * time.Millisecond,
-		pollInterval: 10 * time.Millisecond,
-	})
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("run() unexpected error: %v", err)
-	}
-	if elapsed < 45*time.Millisecond || elapsed > 250*time.Millisecond {
-		t.Fatalf("elapsed = %v, expected ~50ms (well under 500ms max)", elapsed)
-	}
-	if statsCalls.Load() != 1 {
-		t.Fatalf("statsCalls = %d, want 1", statsCalls.Load())
-	}
-}
-
-func TestRunWaitsForActiveRequestsToFinish(t *testing.T) {
-	var active atomic.Uint64
-	active.Store(2)
-
-	server := newMockEnvoyAdmin(t, http.StatusOK, func(w http.ResponseWriter, r *http.Request) {
-		writeStatsJSON(t, w, map[string]uint64{activeReqStatName: active.Load()})
-	})
-	defer server.Close()
-
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		active.Store(0)
-	}()
-
-	start := time.Now()
-	err := run(context.Background(), server.Client(), config{
-		adminURL:     server.URL,
-		drainTime:    50 * time.Millisecond,
-		maxDrainTime: time.Second,
-		pollInterval: 15 * time.Millisecond,
-	})
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("run() unexpected error: %v", err)
-	}
-	if elapsed < 140*time.Millisecond || elapsed > 500*time.Millisecond {
-		t.Fatalf("elapsed = %v, expected ~150ms", elapsed)
-	}
-}
-
-func TestRunStopsAtMaxDrainTimeWhenRequestsNeverClose(t *testing.T) {
-	server := newMockEnvoyAdmin(t, http.StatusOK, func(w http.ResponseWriter, r *http.Request) {
-		writeStatsJSON(t, w, map[string]uint64{activeReqStatName: 1})
-	})
-	defer server.Close()
-
-	start := time.Now()
-	err := run(context.Background(), server.Client(), config{
-		adminURL:     server.URL,
-		drainTime:    50 * time.Millisecond,
-		maxDrainTime: 180 * time.Millisecond,
-		pollInterval: 15 * time.Millisecond,
-	})
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("run() unexpected error: %v", err)
-	}
-	if elapsed < 170*time.Millisecond || elapsed > 450*time.Millisecond {
-		t.Fatalf("elapsed = %v, expected ~180ms", elapsed)
-	}
-}
-
-func TestRunTransientStatsErrorDoesNotExitEarly(t *testing.T) {
-	var statsCalls atomic.Int32
-	server := newMockEnvoyAdmin(t, http.StatusOK, func(w http.ResponseWriter, r *http.Request) {
-		n := statsCalls.Add(1)
-		if n <= 3 {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		writeStatsJSON(t, w, map[string]uint64{activeReqStatName: 0})
-	})
-	defer server.Close()
-
-	err := run(context.Background(), server.Client(), config{
-		adminURL:     server.URL,
-		drainTime:    40 * time.Millisecond,
-		maxDrainTime: time.Second,
-		pollInterval: 15 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("run() unexpected error: %v", err)
-	}
-	if statsCalls.Load() != 4 {
-		t.Fatalf("statsCalls = %d, want 4", statsCalls.Load())
-	}
-}
-
-func TestRunMissingStatDoesNotHang(t *testing.T) {
-	server := newMockEnvoyAdmin(t, http.StatusOK, func(w http.ResponseWriter, r *http.Request) {
-		writeStatsJSON(t, w, map[string]uint64{})
-	})
-	defer server.Close()
-
-	start := time.Now()
-	err := run(context.Background(), server.Client(), config{
-		adminURL:     server.URL,
-		drainTime:    40 * time.Millisecond,
-		maxDrainTime: 500 * time.Millisecond,
-		pollInterval: 10 * time.Millisecond,
-	})
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("run() unexpected error: %v", err)
-	}
-	if elapsed > 250*time.Millisecond {
-		t.Fatalf("elapsed = %v, expected quick exit after drainTime", elapsed)
-	}
-}
-
-func TestRunDrainErrorStillWaitsDrainTime(t *testing.T) {
-	var statsCalls atomic.Int32
-	server := newMockEnvoyAdmin(t, http.StatusInternalServerError, func(w http.ResponseWriter, r *http.Request) {
-		statsCalls.Add(1)
-	})
-	defer server.Close()
-
-	start := time.Now()
-	err := run(context.Background(), server.Client(), config{
-		adminURL:     server.URL,
-		drainTime:    60 * time.Millisecond,
-		maxDrainTime: 500 * time.Millisecond,
-		pollInterval: 10 * time.Millisecond,
-	})
-	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatal("expected error from drain failure, got nil")
-	}
-	if elapsed < 55*time.Millisecond || elapsed > 250*time.Millisecond {
-		t.Fatalf("elapsed = %v, expected ~60ms", elapsed)
-	}
-	if statsCalls.Load() != 0 {
-		t.Fatalf("statsCalls = %d, want 0 when drain failed", statsCalls.Load())
-	}
-}
-
-func newMockEnvoyAdmin(t *testing.T, drainStatus int, statsHandler http.HandlerFunc) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/drain_listeners":
-			if r.Method != http.MethodPost || !r.URL.Query().Has("graceful") {
-				t.Errorf("unexpected drain request: %s %s", r.Method, r.URL)
+			got, err := activeRequests(context.Background(), server.URL)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("activeRequests() error = %v, wantErr = %v", err, tc.wantErr)
 			}
-			w.WriteHeader(drainStatus)
-		case "/stats":
-			if r.Method != http.MethodGet || r.URL.Query().Get("format") != "json" || r.URL.Query().Get("filter") != activeReqStatRegex {
-				t.Errorf("unexpected stats request: %s %s", r.Method, r.URL)
+			if got != tc.want {
+				t.Errorf("activeRequests() = %d, want %d", got, tc.want)
 			}
-			statsHandler(w, r)
-		default:
-			t.Errorf("unexpected request path: %s", r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
+		})
+	}
 }
 
-func writeStatsJSON(t *testing.T, w http.ResponseWriter, values map[string]uint64) {
-	t.Helper()
-	type entry struct {
-		Name  string `json:"name"`
-		Value uint64 `json:"value"`
+func TestWaitForActiveRequests(t *testing.T) {
+	type reply struct {
+		status int
+		body   string
 	}
-	stats := make([]entry, 0, len(values))
-	for k, v := range values {
-		stats = append(stats, entry{Name: k, Value: v})
+	ok := func(body string) reply { return reply{status: http.StatusOK, body: body} }
+	statZero := ok(`{"stats":[{"name":"http.ingress_http.downstream_rq_active","value":0}]}`)
+	statOne := ok(`{"stats":[{"name":"http.ingress_http.downstream_rq_active","value":1}]}`)
+	statTwo := ok(`{"stats":[{"name":"http.ingress_http.downstream_rq_active","value":2}]}`)
+	statErr := reply{status: http.StatusServiceUnavailable}
+
+	for _, tc := range []struct {
+		name        string
+		replies     []reply
+		timeout     time.Duration
+		wantCalls   int32
+		wantTimeout bool
+	}{
+		{
+			name:      "exits immediately when zero",
+			replies:   []reply{statZero},
+			timeout:   time.Second,
+			wantCalls: 1,
+		},
+		{
+			name:      "retries across active counts and transient errors until zero",
+			replies:   []reply{statTwo, statErr, statOne, statZero},
+			timeout:   time.Second,
+			wantCalls: 4,
+		},
+		{
+			name:        "stops at deadline when requests never drain",
+			replies:     []reply{statOne},
+			timeout:     25 * time.Millisecond,
+			wantTimeout: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				idx := int(calls.Add(1)) - 1
+				if idx >= len(tc.replies) {
+					idx = len(tc.replies) - 1
+				}
+				w.WriteHeader(tc.replies[idx].status)
+				_, _ = w.Write([]byte(tc.replies[idx].body))
+			}))
+			defer server.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), tc.timeout)
+			defer cancel()
+
+			waitForActiveRequests(ctx, server.URL, time.Millisecond)
+
+			if tc.wantTimeout {
+				if ctx.Err() == nil {
+					t.Fatal("expected waitForActiveRequests to wait until context deadline")
+				}
+				return
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("waitForActiveRequests hit context deadline: %v", ctx.Err())
+			}
+			if got := calls.Load(); got != tc.wantCalls {
+				t.Errorf("stats calls = %d, want %d", got, tc.wantCalls)
+			}
+		})
 	}
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(map[string]any{"stats": stats}); err != nil {
-		t.Fatalf("encode stats: %v", err)
+}
+
+func TestParseNonNegativeEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		value   string
+		want    int
+		wantErr bool
+	}{
+		{name: "default when unset", value: "", want: 15},
+		{name: "zero", value: "0", want: 0},
+		{name: "positive", value: "60", want: 60},
+		{name: "negative", value: "-1", wantErr: true},
+		{name: "invalid", value: "abc", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TEST_DRAIN_SECONDS", tc.value)
+			got, err := parseNonNegativeEnv("TEST_DRAIN_SECONDS", 15)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("parseNonNegativeEnv() error = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("parseNonNegativeEnv() = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }

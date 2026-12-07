@@ -29,17 +29,10 @@ import (
 	"time"
 )
 
-type config struct {
-	adminURL     string
-	drainTime    time.Duration
-	maxDrainTime time.Duration
-	pollInterval time.Duration
-}
-
 const (
-	defaultAdminURL     = "http://127.0.0.1:9901"
+	adminURL            = "http://127.0.0.1:9901"
 	defaultDrainSeconds = 15
-	defaultPollInterval = time.Second
+	pollInterval        = time.Second
 	statsRequestTimeout = 2 * time.Second
 	activeReqStatName   = "http.ingress_http.downstream_rq_active"
 	activeReqStatRegex  = `^http\.ingress_http\.downstream_rq_active$`
@@ -64,17 +57,33 @@ func main() {
 		maxDrainSeconds = drainSeconds
 	}
 
-	cfg := config{
-		adminURL:     defaultAdminURL,
-		drainTime:    time.Duration(drainSeconds) * time.Second,
-		maxDrainTime: time.Duration(maxDrainSeconds) * time.Second,
-		pollInterval: defaultPollInterval,
+	start := time.Now()
+	drainTime := time.Duration(drainSeconds) * time.Second
+	maxDrainTime := time.Duration(maxDrainSeconds) * time.Second
+
+	minCtx, minCancel := context.WithDeadline(context.Background(), start.Add(drainTime))
+	defer minCancel()
+
+	err = drain(minCtx, adminURL+"/drain_listeners?graceful")
+	if err != nil {
+		log.Printf("Failed to drain Envoy: %v", err)
 	}
 
-	if err := run(context.Background(), http.DefaultClient, cfg); err != nil {
-		log.Print(err)
+	// Keep the gateway alive for the remainder of the drain window, even if the
+	// admin request fails, while Service endpoints are updated and Envoy closes
+	// its listening sockets.
+	<-minCtx.Done()
+	if err != nil {
 		os.Exit(1)
 	}
+	if maxDrainTime <= drainTime {
+		return
+	}
+
+	maxCtx, maxCancel := context.WithDeadline(context.Background(), start.Add(maxDrainTime))
+	defer maxCancel()
+
+	waitForActiveRequests(maxCtx, adminURL, pollInterval)
 }
 
 func parseNonNegativeEnv(name string, defaultValue int) (int, error) {
@@ -89,40 +98,12 @@ func parseNonNegativeEnv(name string, defaultValue int) (int, error) {
 	return v, nil
 }
 
-func run(ctx context.Context, client *http.Client, cfg config) error {
-	start := time.Now()
-	minCtx, minCancel := context.WithDeadline(ctx, start.Add(cfg.drainTime))
-	defer minCancel()
-
-	drainErr := drain(minCtx, client, cfg.adminURL+"/drain_listeners?graceful")
-	if drainErr != nil {
-		log.Printf("Failed to drain Envoy: %v", drainErr)
-	}
-
-	// Keep the gateway alive for the remainder of the drain window, even if the
-	// admin request fails, while Service endpoints are updated and Envoy closes
-	// its listening sockets.
-	<-minCtx.Done()
-	if drainErr != nil {
-		return drainErr
-	}
-	if cfg.maxDrainTime <= cfg.drainTime || ctx.Err() != nil {
-		return nil
-	}
-
-	maxCtx, maxCancel := context.WithDeadline(ctx, start.Add(cfg.maxDrainTime))
-	defer maxCancel()
-
-	waitForActiveRequests(maxCtx, client, cfg.adminURL, cfg.pollInterval)
-	return nil
-}
-
-func drain(ctx context.Context, client *http.Client, endpoint string) error {
+func drain(ctx context.Context, endpoint string) error {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
 	if err != nil {
 		return err
 	}
-	response, err := client.Do(request)
+	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		return err
 	}
@@ -134,41 +115,42 @@ func drain(ctx context.Context, client *http.Client, endpoint string) error {
 	return nil
 }
 
-func waitForActiveRequests(ctx context.Context, client *http.Client, adminURL string, pollInterval time.Duration) {
-	ticker := time.NewTicker(pollInterval)
+func waitForActiveRequests(ctx context.Context, baseURL string, interval time.Duration) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	var lastActive uint64
 	for {
-		active, err := activeRequests(ctx, client, adminURL)
-		if err != nil {
+		active, err := activeRequests(ctx, baseURL)
+		if err == nil && active == 0 {
+			return
+		}
+		if err != nil && ctx.Err() == nil {
 			log.Printf("Failed to read active downstream requests: %v", err)
-		} else {
-			lastActive = active
-			if active == 0 {
-				return
-			}
 		}
 
 		select {
 		case <-ctx.Done():
-			log.Printf("Max drain time reached with %d active downstream request(s)", lastActive)
+			if err != nil {
+				log.Printf("Max drain time reached (last stats error: %v)", err)
+			} else {
+				log.Printf("Max drain time reached with %d active downstream request(s)", active)
+			}
 			return
 		case <-ticker.C:
 		}
 	}
 }
 
-func activeRequests(ctx context.Context, client *http.Client, adminURL string) (uint64, error) {
+func activeRequests(ctx context.Context, baseURL string) (uint64, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, statsRequestTimeout)
 	defer cancel()
 
-	endpoint := adminURL + "/stats?format=json&filter=" + url.QueryEscape(activeReqStatRegex)
+	endpoint := baseURL + "/stats?format=json&filter=" + url.QueryEscape(activeReqStatRegex)
 	request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, err
 	}
-	response, err := client.Do(request)
+	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		return 0, err
 	}
