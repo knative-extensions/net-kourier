@@ -53,9 +53,13 @@ spec:
           command:
             - /usr/local/bin/envoy
           env:
-            # Used by Envoy's drain timer and the preStop helper's deadline.
+            # Used by Envoy's drain timer and the preStop helper's minimum drain wait.
             - name: DRAIN_TIME_SECONDS
               value: "15"
+            # Upper bound to keep Envoy alive while active downstream requests/streams
+            # (HTTP, WebSockets, gRPC) finish draining.
+            - name: MAX_DRAIN_TIME_SECONDS
+              value: "60"
           image: docker.io/envoyproxy/envoy:v1.37-latest
           name: kourier-gateway
           ports:
@@ -129,10 +133,10 @@ spec:
             limits:
               cpu: "1"
               memory: 800Mi
-      # The grace period includes preStop. Keep it longer than DRAIN_TIME_SECONDS
+      # The grace period includes preStop. Keep it longer than MAX_DRAIN_TIME_SECONDS
       # to leave time for Envoy to handle SIGTERM after the hook finishes;
       # kubelet eventually sends SIGKILL if the grace period expires.
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: 90
       volumes:
         - name: config-volume
           configMap:
