@@ -51,11 +51,11 @@ func TestDrain(t *testing.T) {
 	}
 }
 
-func TestRunExitsPromptlyWhenNoActiveUpgrades(t *testing.T) {
+func TestRunExitsPromptlyWhenNoActiveRequests(t *testing.T) {
 	var statsCalls atomic.Int32
 	server := newMockEnvoyAdmin(t, http.StatusOK, func(w http.ResponseWriter, r *http.Request) {
 		statsCalls.Add(1)
-		writeStatsJSON(t, w, map[string]uint64{upgradeActiveStatName: 0})
+		writeStatsJSON(t, w, map[string]uint64{activeReqStatName: 0})
 	})
 	defer server.Close()
 
@@ -78,12 +78,12 @@ func TestRunExitsPromptlyWhenNoActiveUpgrades(t *testing.T) {
 	}
 }
 
-func TestRunWaitsForActiveUpgradesToFinish(t *testing.T) {
+func TestRunWaitsForActiveRequestsToFinish(t *testing.T) {
 	var active atomic.Uint64
 	active.Store(2)
 
 	server := newMockEnvoyAdmin(t, http.StatusOK, func(w http.ResponseWriter, r *http.Request) {
-		writeStatsJSON(t, w, map[string]uint64{upgradeActiveStatName: active.Load()})
+		writeStatsJSON(t, w, map[string]uint64{activeReqStatName: active.Load()})
 	})
 	defer server.Close()
 
@@ -108,9 +108,9 @@ func TestRunWaitsForActiveUpgradesToFinish(t *testing.T) {
 	}
 }
 
-func TestRunStopsAtMaxDrainTimeWhenUpgradesNeverClose(t *testing.T) {
+func TestRunStopsAtMaxDrainTimeWhenRequestsNeverClose(t *testing.T) {
 	server := newMockEnvoyAdmin(t, http.StatusOK, func(w http.ResponseWriter, r *http.Request) {
-		writeStatsJSON(t, w, map[string]uint64{upgradeActiveStatName: 1})
+		writeStatsJSON(t, w, map[string]uint64{activeReqStatName: 1})
 	})
 	defer server.Close()
 
@@ -138,7 +138,7 @@ func TestRunTransientStatsErrorDoesNotExitEarly(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		writeStatsJSON(t, w, map[string]uint64{upgradeActiveStatName: 0})
+		writeStatsJSON(t, w, map[string]uint64{activeReqStatName: 0})
 	})
 	defer server.Close()
 
@@ -214,7 +214,7 @@ func newMockEnvoyAdmin(t *testing.T, drainStatus int, statsHandler http.HandlerF
 			}
 			w.WriteHeader(drainStatus)
 		case "/stats":
-			if r.Method != http.MethodGet || r.URL.Query().Get("format") != "json" || r.URL.Query().Get("filter") != upgradeActiveStatRegex {
+			if r.Method != http.MethodGet || r.URL.Query().Get("format") != "json" || r.URL.Query().Get("filter") != activeReqStatRegex {
 				t.Errorf("unexpected stats request: %s %s", r.Method, r.URL)
 			}
 			statsHandler(w, r)

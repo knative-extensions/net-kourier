@@ -37,12 +37,12 @@ type config struct {
 }
 
 const (
-	defaultAdminURL        = "http://127.0.0.1:9901"
-	defaultDrainSeconds    = 15
-	defaultPollInterval    = time.Second
-	statsRequestTimeout    = 2 * time.Second
-	upgradeActiveStatName  = "http.ingress_http.downstream_cx_upgrades_active"
-	upgradeActiveStatRegex = `^http\.ingress_http\.downstream_cx_upgrades_active$`
+	defaultAdminURL     = "http://127.0.0.1:9901"
+	defaultDrainSeconds = 15
+	defaultPollInterval = time.Second
+	statsRequestTimeout = 2 * time.Second
+	activeReqStatName   = "http.ingress_http.downstream_rq_active"
+	activeReqStatRegex  = `^http\.ingress_http\.downstream_rq_active$`
 )
 
 func main() {
@@ -113,7 +113,7 @@ func run(ctx context.Context, client *http.Client, cfg config) error {
 	maxCtx, maxCancel := context.WithDeadline(ctx, start.Add(cfg.maxDrainTime))
 	defer maxCancel()
 
-	waitForUpgrades(maxCtx, client, cfg.adminURL, cfg.pollInterval)
+	waitForActiveRequests(maxCtx, client, cfg.adminURL, cfg.pollInterval)
 	return nil
 }
 
@@ -134,15 +134,15 @@ func drain(ctx context.Context, client *http.Client, endpoint string) error {
 	return nil
 }
 
-func waitForUpgrades(ctx context.Context, client *http.Client, adminURL string, pollInterval time.Duration) {
+func waitForActiveRequests(ctx context.Context, client *http.Client, adminURL string, pollInterval time.Duration) {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
 	var lastActive uint64
 	for {
-		active, err := activeUpgrades(ctx, client, adminURL)
+		active, err := activeRequests(ctx, client, adminURL)
 		if err != nil {
-			log.Printf("Failed to read active WebSocket upgrades: %v", err)
+			log.Printf("Failed to read active downstream requests: %v", err)
 		} else {
 			lastActive = active
 			if active == 0 {
@@ -152,18 +152,18 @@ func waitForUpgrades(ctx context.Context, client *http.Client, adminURL string, 
 
 		select {
 		case <-ctx.Done():
-			log.Printf("Max drain time reached with %d active WebSocket upgrade(s)", lastActive)
+			log.Printf("Max drain time reached with %d active downstream request(s)", lastActive)
 			return
 		case <-ticker.C:
 		}
 	}
 }
 
-func activeUpgrades(ctx context.Context, client *http.Client, adminURL string) (uint64, error) {
+func activeRequests(ctx context.Context, client *http.Client, adminURL string) (uint64, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, statsRequestTimeout)
 	defer cancel()
 
-	endpoint := adminURL + "/stats?format=json&filter=" + url.QueryEscape(upgradeActiveStatRegex)
+	endpoint := adminURL + "/stats?format=json&filter=" + url.QueryEscape(activeReqStatRegex)
 	request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return 0, err
@@ -189,11 +189,11 @@ func activeUpgrades(ctx context.Context, client *http.Client, adminURL string) (
 	}
 
 	for _, stat := range payload.Stats {
-		if stat.Name == upgradeActiveStatName {
+		if stat.Name == activeReqStatName {
 			return stat.Value, nil
 		}
 	}
 	// Stat absent on a healthy 200 response (e.g. LDS has not registered
-	// ingress_http yet): no active WebSocket upgrades to wait for.
+	// ingress_http yet): no active downstream requests to wait for.
 	return 0, nil
 }

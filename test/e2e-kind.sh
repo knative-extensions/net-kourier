@@ -312,7 +312,7 @@ go test -race -count=1 -timeout=10m -tags=e2e ./test/tracing/... \
 echo ">> Cleanup Tracing"
 kubectl delete -f test/config/tracing
 
-echo ">> Change DRAIN_TIME_SECONDS for graceful shutdown tests"
+echo ">> Change MAX_DRAIN_TIME_SECONDS for graceful shutdown tests"
 kubectl -n "${KOURIER_GATEWAY_NAMESPACE}" patch deployment/3scale-kourier-gateway -p '{
   "spec": {
     "template": {
@@ -323,7 +323,11 @@ kubectl -n "${KOURIER_GATEWAY_NAMESPACE}" patch deployment/3scale-kourier-gatewa
             "env": [
               {
                 "name": "DRAIN_TIME_SECONDS",
-                "value": "30"
+                "value": "15"
+              },
+              {
+                "name": "MAX_DRAIN_TIME_SECONDS",
+                "value": "45"
               }
             ]
           }
@@ -335,7 +339,7 @@ kubectl -n "${KOURIER_GATEWAY_NAMESPACE}" patch deployment/3scale-kourier-gatewa
 kubectl -n "${KOURIER_GATEWAY_NAMESPACE}" rollout status deployment/3scale-kourier-gateway --timeout=300s
 
 echo ">> Running graceful shutdown tests"
-DRAIN_TIME_SECONDS=30 go test -race -count=1 -timeout=20m -tags=e2e ./test/gracefulshutdown \
+DRAIN_TIME_SECONDS=15 MAX_DRAIN_TIME_SECONDS=45 go test -race -count=1 -timeout=20m -tags=e2e ./test/gracefulshutdown \
   --ingressendpoint="${IPS[0]}" \
   --ingressClass=kourier.ingress.networking.knative.dev \
   --cluster-suffix="$CLUSTER_SUFFIX"
@@ -351,6 +355,10 @@ kubectl -n "${KOURIER_GATEWAY_NAMESPACE}" patch deployment/3scale-kourier-gatewa
               {
                 "name": "DRAIN_TIME_SECONDS",
                 "value": "15"
+              },
+              {
+                "name": "MAX_DRAIN_TIME_SECONDS",
+                "value": "60"
               }
             ]
           }

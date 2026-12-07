@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -33,6 +34,8 @@ import (
 
 	"github.com/gorilla/websocket"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"gotest.tools/v3/assert"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -41,6 +44,7 @@ import (
 	"knative.dev/networking/pkg/apis/networking/v1alpha1"
 	"knative.dev/networking/test"
 	"knative.dev/networking/test/conformance/ingress"
+	ping "knative.dev/networking/test/test_images/grpc-ping/proto"
 )
 
 const (
@@ -49,18 +53,206 @@ const (
 )
 
 func TestGracefulShutdown(t *testing.T) {
-	gatewayNs := kourierGatewayNamespace
-	if gatewayNsOverride := os.Getenv("GATEWAY_NAMESPACE_OVERRIDE"); gatewayNsOverride != "" {
-		gatewayNs = gatewayNsOverride
+	gatewayNs := gatewayNamespace()
+	drainTime, maxDrainTime := drainDurations(t)
+
+	clients := test.Setup(t)
+	ctx := context.Background()
+	waitForReadyGatewayPod(ctx, t, clients, gatewayNs)
+
+	// Create HTTP timeout service and ingress.
+	httpName, httpPort, _ := ingress.CreateTimeoutService(ctx, t, clients)
+	_, httpClient, _ := createSimpleIngress(ctx, t, clients, httpName, httpPort)
+
+	tests := []struct {
+		name            string
+		requestDuration time.Duration
+		wantStatusCode  int
+	}{
+		{
+			name:            fmt.Sprintf("HTTP request shorter than drain time (%s)", drainTime),
+			requestDuration: drainTime - 3*time.Second,
+			wantStatusCode:  http.StatusOK,
+		},
+		{
+			name:            fmt.Sprintf("HTTP request longer than max drain time (%s)", maxDrainTime),
+			requestDuration: maxDrainTime + 5*time.Second,
+			wantStatusCode:  0,
+		},
 	}
 
-	// Retrieve drain time from environment
-	var drainTime time.Duration
+	var (
+		wsConn     *websocket.Conn
+		grpcConn   *grpc.ClientConn
+		grpcStream ping.PingService_PingStreamClient
+		grpcCancel context.CancelFunc
+	)
+	const streamSuffix = "- pong"
+	extendedDrain := maxDrainTime >= drainTime+10*time.Second
+	if extendedDrain {
+		holdDuration := drainTime + 5*time.Second
+		tests = append(tests, struct {
+			name            string
+			requestDuration time.Duration
+			wantStatusCode  int
+		}{
+			name:            fmt.Sprintf("HTTP request between drain time (%s) and max drain time (%s)", drainTime, maxDrainTime),
+			requestDuration: holdDuration,
+			wantStatusCode:  http.StatusOK,
+		})
+
+		wsConn = dialWebSocket(ctx, t, clients, streamSuffix)
+		defer wsConn.Close()
+		if err := echoWebSocket(wsConn, "before-delete", streamSuffix); err != nil {
+			t.Fatal("Initial WebSocket echo failed:", err)
+		}
+
+		grpcConn, grpcStream, grpcCancel = dialGRPCStream(ctx, t, clients, streamSuffix, maxDrainTime+30*time.Second)
+		defer grpcCancel()
+		defer grpcConn.Close()
+		if err := echoGRPC(grpcStream, "before-delete", streamSuffix); err != nil {
+			t.Fatal("Initial gRPC echo failed:", err)
+		}
+	}
+
+	g := new(errgroup.Group)
+	var statusCodes sync.Map
+
+	for _, tc := range tests {
+		g.Go(func() error {
+			statusCode, err := sendRequest(httpClient, httpName, tc.requestDuration)
+			statusCodes.Store(tc.name, statusCode)
+			return err
+		})
+	}
+
+	if extendedDrain {
+		holdDuration := drainTime + 5*time.Second
+		g.Go(func() error {
+			defer wsConn.Close()
+			start := time.Now()
+			for i := 0; time.Since(start) < holdDuration; i++ {
+				time.Sleep(time.Second)
+				if err := echoWebSocket(wsConn, fmt.Sprintf("ws-%d", i), streamSuffix); err != nil {
+					return fmt.Errorf("WebSocket failed after %v: %w", time.Since(start), err)
+				}
+			}
+			t.Logf("WebSocket survived %v past gateway deletion (DRAIN_TIME_SECONDS=%v)", time.Since(start).Round(time.Millisecond), drainTime)
+			return nil
+		})
+		g.Go(func() error {
+			defer grpcConn.Close()
+			start := time.Now()
+			for i := 0; time.Since(start) < holdDuration; i++ {
+				time.Sleep(time.Second)
+				if err := echoGRPC(grpcStream, fmt.Sprintf("grpc-%d", i), streamSuffix); err != nil {
+					return fmt.Errorf("gRPC stream failed after %v: %w", time.Since(start), err)
+				}
+			}
+			_ = grpcStream.CloseSend()
+			t.Logf("gRPC bidirectional stream survived %v past gateway deletion (DRAIN_TIME_SECONDS=%v)", time.Since(start).Round(time.Millisecond), drainTime)
+			return nil
+		})
+	}
+
+	// Ensure the HTTP requests are in-flight before terminating gateway pods.
+	time.Sleep(time.Second)
+	deleteActiveGatewayPods(ctx, t, clients, gatewayNs)
+
+	if err := g.Wait(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range tests {
+		statusCode, _ := statusCodes.Load(tc.name)
+		assert.Equal(t, statusCode.(int), tc.wantStatusCode, fmt.Sprintf("%s has failed: expected %d, got %v",
+			tc.name, tc.wantStatusCode, statusCode))
+	}
+}
+
+func TestGracefulShutdownExitsWhenDrained(t *testing.T) {
+	gatewayNs := gatewayNamespace()
+	drainTime, maxDrainTime := drainDurations(t)
+	if maxDrainTime < drainTime+15*time.Second {
+		t.Skipf("Skipping early-exit test because MAX_DRAIN_TIME_SECONDS (%v) is not at least 15s above DRAIN_TIME_SECONDS (%v)", maxDrainTime, drainTime)
+	}
+
+	clients := test.Setup(t)
+	ctx := context.Background()
+	waitForReadyGatewayPod(ctx, t, clients, gatewayNs)
+
+	const streamSuffix = "- pong"
+	wsConn := dialWebSocket(ctx, t, clients, streamSuffix)
+	defer wsConn.Close()
+	if err := echoWebSocket(wsConn, "before-delete", streamSuffix); err != nil {
+		t.Fatal("Initial WebSocket echo failed:", err)
+	}
+
+	grpcConn, grpcStream, grpcCancel := dialGRPCStream(ctx, t, clients, streamSuffix, maxDrainTime+30*time.Second)
+	defer grpcCancel()
+	defer grpcConn.Close()
+	if err := echoGRPC(grpcStream, "before-delete", streamSuffix); err != nil {
+		t.Fatal("Initial gRPC echo failed:", err)
+	}
+
+	deletedPods := deleteActiveGatewayPods(ctx, t, clients, gatewayNs)
+	t.Logf("Deleted gateway pods %v; holding WebSocket and gRPC stream past DRAIN_TIME_SECONDS (%v)", deletedPods, drainTime)
+
+	holdDuration := drainTime + 5*time.Second
+	start := time.Now()
+	for i := 0; time.Since(start) < holdDuration; i++ {
+		time.Sleep(time.Second)
+		if err := echoWebSocket(wsConn, fmt.Sprintf("ws-%d", i), streamSuffix); err != nil {
+			t.Fatalf("WebSocket failed after %v: %v", time.Since(start), err)
+		}
+		if err := echoGRPC(grpcStream, fmt.Sprintf("grpc-%d", i), streamSuffix); err != nil {
+			t.Fatalf("gRPC stream failed after %v: %v", time.Since(start), err)
+		}
+	}
+
+	// Close both streams and verify the terminating gateway pod exits promptly,
+	// well before MAX_DRAIN_TIME_SECONDS.
+	closedAt := time.Now()
+	if err := wsConn.Close(); err != nil {
+		t.Fatalf("Failed to close WebSocket: %v", err)
+	}
+	_ = grpcStream.CloseSend()
+	grpcCancel()
+	if err := grpcConn.Close(); err != nil {
+		t.Fatalf("Failed to close gRPC connection: %v", err)
+	}
+
+	earlyExitLimit := maxDrainTime - holdDuration - 5*time.Second
+	if earlyExitLimit < 10*time.Second {
+		earlyExitLimit = 10 * time.Second
+	}
+	for _, podName := range deletedPods {
+		if err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, earlyExitLimit, true, func(ctx context.Context) (bool, error) {
+			_, err := clients.KubeClient.CoreV1().Pods(gatewayNs).Get(ctx, podName, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
+			return false, err
+		}); err != nil {
+			t.Fatalf("Deleted gateway pod %s did not terminate within %v after streams closed: %v", podName, earlyExitLimit, err)
+		}
+		t.Logf("Gateway pod %s terminated %v after streams closed (maxDrainTime=%v)", podName, time.Since(closedAt).Round(time.Millisecond), maxDrainTime)
+	}
+}
+
+func gatewayNamespace() string {
+	if ns := os.Getenv("GATEWAY_NAMESPACE_OVERRIDE"); ns != "" {
+		return ns
+	}
+	return kourierGatewayNamespace
+}
+
+func drainDurations(t *testing.T) (time.Duration, time.Duration) {
+	t.Helper()
 	drainTimeSeconds := os.Getenv("DRAIN_TIME_SECONDS")
 	if drainTimeSeconds == "" {
 		t.Fatal("DRAIN_TIME_SECONDS environment variable must be set")
 	}
-
 	drainTime, err := time.ParseDuration(drainTimeSeconds + "s")
 	if err != nil {
 		t.Fatal("DRAIN_TIME_SECONDS is an invalid duration:", err)
@@ -69,12 +261,71 @@ func TestGracefulShutdown(t *testing.T) {
 		t.Fatal("DRAIN_TIME_SECONDS must be greater than 5")
 	}
 
-	clients := test.Setup(t)
-	ctx := context.Background()
+	maxDrainTime := drainTime
+	if maxSeconds := os.Getenv("MAX_DRAIN_TIME_SECONDS"); maxSeconds != "" {
+		maxDrainTime, err = time.ParseDuration(maxSeconds + "s")
+		if err != nil {
+			t.Fatal("MAX_DRAIN_TIME_SECONDS is an invalid duration:", err)
+		}
+		if maxDrainTime < drainTime {
+			t.Fatalf("MAX_DRAIN_TIME_SECONDS (%v) must be >= DRAIN_TIME_SECONDS (%v)", maxDrainTime, drainTime)
+		}
+	}
+	return drainTime, maxDrainTime
+}
 
-	// Create a service and an ingress
-	name, port, _ := ingress.CreateTimeoutService(ctx, t, clients)
-	_, client, _ := ingress.CreateIngressReady(ctx, t, clients, v1alpha1.IngressSpec{
+func waitForReadyGatewayPod(ctx context.Context, t *testing.T, clients *test.Clients, gatewayNs string) {
+	t.Helper()
+	if err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
+		pods, err := clients.KubeClient.CoreV1().Pods(gatewayNs).List(ctx, metav1.ListOptions{
+			LabelSelector: kourierGatewayLabel,
+		})
+		if err != nil {
+			return false, err
+		}
+		for _, p := range pods.Items {
+			if p.DeletionTimestamp != nil {
+				continue
+			}
+			for _, c := range p.Status.Conditions {
+				if c.Type == "Ready" && c.Status == "True" {
+					return true, nil
+				}
+			}
+		}
+		return false, nil
+	}); err != nil {
+		t.Fatal("Timed out waiting for ready gateway pod:", err)
+	}
+}
+
+func deleteActiveGatewayPods(ctx context.Context, t *testing.T, clients *test.Clients, gatewayNs string) []string {
+	t.Helper()
+	gatewayPods, err := clients.KubeClient.CoreV1().Pods(gatewayNs).List(ctx, metav1.ListOptions{
+		LabelSelector: kourierGatewayLabel,
+	})
+	if err != nil {
+		t.Fatal("Failed to get Gateway pods:", err)
+	}
+	deletedPods := make([]string, 0, len(gatewayPods.Items))
+	for _, pod := range gatewayPods.Items {
+		if pod.DeletionTimestamp != nil {
+			continue
+		}
+		deletedPods = append(deletedPods, pod.Name)
+		if err := clients.KubeClient.CoreV1().Pods(gatewayNs).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+			t.Fatalf("Failed to delete pod %s: %v", pod.Name, err)
+		}
+	}
+	if len(deletedPods) == 0 {
+		t.Fatal("No active gateway pods found to delete")
+	}
+	return deletedPods
+}
+
+func createSimpleIngress(ctx context.Context, t *testing.T, clients *test.Clients, name string, port int) (*v1alpha1.Ingress, *http.Client, context.CancelFunc) {
+	t.Helper()
+	return ingress.CreateIngressReady(ctx, t, clients, v1alpha1.IngressSpec{
 		Rules: []v1alpha1.IngressRule{{
 			Hosts:      []string{name + ".example.com"},
 			Visibility: v1alpha1.IngressVisibilityExternalIP,
@@ -91,66 +342,89 @@ func TestGracefulShutdown(t *testing.T) {
 			},
 		}},
 	})
+}
 
-	tests := []struct {
-		name            string
-		requestDuration time.Duration
-		wantStatusCode  int
-	}{
-		{
-			name:            fmt.Sprintf("do a request taking slightly less than the drain time: %s", drainTime),
-			requestDuration: drainTime - (3 * time.Second),
-			wantStatusCode:  http.StatusOK,
-		},
-		{
-			name:            fmt.Sprintf("do a request taking slightly more than the drain time: %s", drainTime),
-			requestDuration: drainTime + (3 * time.Second),
-			wantStatusCode:  0,
-		},
+func dialWebSocket(ctx context.Context, t *testing.T, clients *test.Clients, suffix string) *websocket.Conn {
+	t.Helper()
+	name, port, _ := ingress.CreateWebsocketService(ctx, t, clients, suffix)
+	ing, _, _ := createSimpleIngress(ctx, t, clients, name, port)
+	domain := name + ".example.com"
+
+	dialer := websocket.Dialer{
+		NetDialContext:   ingress.CreateDialContext(ctx, t, ing, clients),
+		Proxy:            http.ProxyFromEnvironment,
+		HandshakeTimeout: 30 * time.Second,
 	}
-
-	g := new(errgroup.Group)
-	var statusCodes sync.Map
-
-	// Run all requests asynchronously at the same time, and collect the results in statusCodes map
-	for i := range tests {
-		test := tests[i]
-
-		g.Go(func() error {
-			statusCode, err := sendRequest(client, name, test.requestDuration)
-			statusCodes.Store(test.name, statusCode)
-			return err
-		})
+	u := url.URL{Scheme: "ws", Host: domain, Path: "/"}
+	conn, resp, err := dialer.Dial(u.String(), http.Header{"Host": {domain}})
+	if resp != nil && resp.Body != nil {
+		defer resp.Body.Close()
 	}
-
-	// Ensures the requests sent by the goroutines above are in-flight
-	time.Sleep(1 * time.Second)
-
-	// Retrieve and delete all gateway pods
-	gatewayPods, err := clients.KubeClient.CoreV1().Pods(gatewayNs).List(ctx, metav1.ListOptions{
-		LabelSelector: kourierGatewayLabel,
-	})
 	if err != nil {
-		t.Fatal("Failed to get Gateway pods:", err)
+		t.Fatal("Failed to dial WebSocket:", err)
+	}
+	return conn
+}
+
+func echoWebSocket(conn *websocket.Conn, msg, suffix string) error {
+	deadline := time.Now().Add(5 * time.Second)
+	_ = conn.SetWriteDeadline(deadline)
+	_ = conn.SetReadDeadline(deadline)
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(msg)); err != nil {
+		return err
+	}
+	mt, got, err := conn.ReadMessage()
+	if err != nil {
+		return err
+	}
+	want := msg + " " + suffix
+	if mt != websocket.TextMessage || string(got) != want {
+		return fmt.Errorf("WebSocket echo = (%d, %q), want (%d, %q)", mt, got, websocket.TextMessage, want)
+	}
+	return nil
+}
+
+func dialGRPCStream(ctx context.Context, t *testing.T, clients *test.Clients, suffix string, timeout time.Duration) (*grpc.ClientConn, ping.PingService_PingStreamClient, context.CancelFunc) {
+	t.Helper()
+	name, port, _ := ingress.CreateGRPCService(ctx, t, clients, suffix)
+	ing, _, _ := createSimpleIngress(ctx, t, clients, name, port)
+	domain := name + ".example.com"
+	dialCtx := ingress.CreateDialContext(ctx, t, ing, clients)
+
+	conn, err := grpc.NewClient(
+		"passthrough:///"+domain+":80",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+			return dialCtx(ctx, "tcp", addr)
+		}),
+	)
+	if err != nil {
+		t.Fatal("Failed to create gRPC client:", err)
 	}
 
-	for _, gatewayPod := range gatewayPods.Items {
-		if err := clients.KubeClient.CoreV1().Pods(gatewayNs).Delete(ctx, gatewayPod.Name, metav1.DeleteOptions{}); err != nil {
-			t.Fatalf("Failed to delete pod %s: %v", gatewayPod.Name, err)
-		}
+	streamCtx, cancel := context.WithTimeout(ctx, timeout)
+	stream, err := ping.NewPingServiceClient(conn).PingStream(streamCtx)
+	if err != nil {
+		cancel()
+		conn.Close()
+		t.Fatal("PingStream() failed:", err)
 	}
+	return conn, stream, cancel
+}
 
-	// Wait until we get responses from the asynchronous requests
-	if err := g.Wait(); err != nil {
-		t.Fatal(err)
+func echoGRPC(stream ping.PingService_PingStreamClient, msg, suffix string) error {
+	if err := stream.Send(&ping.Request{Msg: msg}); err != nil {
+		return err
 	}
-
-	for _, test := range tests {
-		statusCode, _ := statusCodes.Load(test.name)
-
-		assert.Equal(t, statusCode.(int), test.wantStatusCode, fmt.Sprintf("%s has failed: expected %d, got %s",
-			test.name, test.wantStatusCode, statusCode))
+	resp, err := stream.Recv()
+	if err != nil {
+		return err
 	}
+	want := msg + suffix
+	if resp.Msg != want {
+		return fmt.Errorf("gRPC echo = %q, want %q", resp.Msg, want)
+	}
+	return nil
 }
 
 func sendRequest(client *http.Client, name string, requestTimeout time.Duration) (statusCode int, err error) {
@@ -173,153 +447,4 @@ func sendRequest(client *http.Client, name string, requestTimeout time.Duration)
 	defer resp.Body.Close()
 
 	return resp.StatusCode, nil
-}
-
-func TestGracefulShutdownWebSocket(t *testing.T) {
-	gatewayNs := kourierGatewayNamespace
-	if gatewayNsOverride := os.Getenv("GATEWAY_NAMESPACE_OVERRIDE"); gatewayNsOverride != "" {
-		gatewayNs = gatewayNsOverride
-	}
-
-	drainTimeSeconds := os.Getenv("DRAIN_TIME_SECONDS")
-	if drainTimeSeconds == "" {
-		t.Fatal("DRAIN_TIME_SECONDS environment variable must be set")
-	}
-	drainTime, err := time.ParseDuration(drainTimeSeconds + "s")
-	if err != nil {
-		t.Fatal("DRAIN_TIME_SECONDS is an invalid duration:", err)
-	}
-
-	clients := test.Setup(t)
-	ctx := context.Background()
-
-	// Ensure a ready, non-terminating gateway pod exists (e.g. right after TestGracefulShutdown).
-	if err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
-		pods, err := clients.KubeClient.CoreV1().Pods(gatewayNs).List(ctx, metav1.ListOptions{
-			LabelSelector: kourierGatewayLabel,
-		})
-		if err != nil {
-			return false, err
-		}
-		for _, p := range pods.Items {
-			if p.DeletionTimestamp != nil {
-				continue
-			}
-			for _, c := range p.Status.Conditions {
-				if c.Type == "Ready" && c.Status == "True" {
-					return true, nil
-				}
-			}
-		}
-		return false, nil
-	}); err != nil {
-		t.Fatal("Timed out waiting for ready gateway pod:", err)
-	}
-
-	const suffix = "- pong"
-	name, port, _ := ingress.CreateWebsocketService(ctx, t, clients, suffix)
-	domain := name + ".example.com"
-
-	ing, _, _ := ingress.CreateIngressReady(ctx, t, clients, v1alpha1.IngressSpec{
-		Rules: []v1alpha1.IngressRule{{
-			Hosts:      []string{domain},
-			Visibility: v1alpha1.IngressVisibilityExternalIP,
-			HTTP: &v1alpha1.HTTPIngressRuleValue{
-				Paths: []v1alpha1.HTTPIngressPath{{
-					Splits: []v1alpha1.IngressBackendSplit{{
-						IngressBackend: v1alpha1.IngressBackend{
-							ServiceName:      name,
-							ServiceNamespace: test.ServingNamespace,
-							ServicePort:      intstr.FromInt(port),
-						},
-					}},
-				}},
-			},
-		}},
-	})
-
-	dialer := websocket.Dialer{
-		NetDialContext:   ingress.CreateDialContext(ctx, t, ing, clients),
-		Proxy:            http.ProxyFromEnvironment,
-		HandshakeTimeout: 30 * time.Second,
-	}
-	u := url.URL{Scheme: "ws", Host: domain, Path: "/"}
-	conn, resp, err := dialer.Dial(u.String(), http.Header{"Host": {domain}})
-	if resp != nil && resp.Body != nil {
-		defer resp.Body.Close()
-	}
-	if err != nil {
-		t.Fatal("Failed to dial WebSocket:", err)
-	}
-	defer conn.Close()
-
-	echo := func(msg string) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		_ = conn.SetWriteDeadline(deadline)
-		_ = conn.SetReadDeadline(deadline)
-		if err := conn.WriteMessage(websocket.TextMessage, []byte(msg)); err != nil {
-			t.Fatalf("WebSocket write failed: %v", err)
-		}
-		mt, got, err := conn.ReadMessage()
-		if err != nil {
-			t.Fatalf("WebSocket read failed: %v", err)
-		}
-		want := msg + " " + suffix
-		if mt != websocket.TextMessage || string(got) != want {
-			t.Fatalf("WebSocket echo = (%d, %q), want (%d, %q)", mt, got, websocket.TextMessage, want)
-		}
-	}
-
-	echo("before-delete")
-
-	// Delete all current gateway pods while the WebSocket is active.
-	gatewayPods, err := clients.KubeClient.CoreV1().Pods(gatewayNs).List(ctx, metav1.ListOptions{
-		LabelSelector: kourierGatewayLabel,
-	})
-	if err != nil {
-		t.Fatal("Failed to list gateway pods:", err)
-	}
-	deletedPods := make([]string, 0, len(gatewayPods.Items))
-	for _, pod := range gatewayPods.Items {
-		if pod.DeletionTimestamp != nil {
-			continue
-		}
-		deletedPods = append(deletedPods, pod.Name)
-		if err := clients.KubeClient.CoreV1().Pods(gatewayNs).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
-			t.Fatalf("Failed to delete gateway pod %s: %v", pod.Name, err)
-		}
-	}
-	if len(deletedPods) == 0 {
-		t.Fatal("No active gateway pods found to delete")
-	}
-	t.Logf("Deleted gateway pods %v; verifying WebSocket survives past DRAIN_TIME_SECONDS (%v)", deletedPods, drainTime)
-
-	// Keep exchanging messages past DRAIN_TIME_SECONDS (drainTime + 10s).
-	holdDuration := drainTime + 10*time.Second
-	start := time.Now()
-	for i := 0; time.Since(start) < holdDuration; i++ {
-		time.Sleep(time.Second)
-		echo(fmt.Sprintf("during-drain-%d", i))
-	}
-	t.Logf("WebSocket survived %v after gateway pod deletion (DRAIN_TIME_SECONDS=%v)", time.Since(start).Round(time.Millisecond), drainTime)
-
-	// Close the WebSocket and verify the terminating gateway pod exits promptly
-	// (well before MAX_DRAIN_TIME_SECONDS=60s).
-	closedAt := time.Now()
-	if err := conn.Close(); err != nil {
-		t.Fatalf("Failed to close WebSocket: %v", err)
-	}
-	for _, podName := range deletedPods {
-		if err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 15*time.Second, true, func(ctx context.Context) (bool, error) {
-			_, err := clients.KubeClient.CoreV1().Pods(gatewayNs).Get(ctx, podName, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) {
-				return true, nil
-			}
-			return false, err
-		}); err != nil {
-			t.Fatalf("Deleted gateway pod %s did not terminate promptly after WebSocket close: %v", podName, err)
-		}
-		t.Logf("Gateway pod %s terminated %v after WebSocket closed", podName, time.Since(closedAt).Round(time.Millisecond))
-	}
 }
