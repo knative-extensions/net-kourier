@@ -31,10 +31,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"golang.org/x/sync/errgroup"
 	"gotest.tools/v3/assert"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"knative.dev/networking/pkg/apis/networking/v1alpha1"
 	"knative.dev/networking/test"
 	"knative.dev/networking/test/conformance/ingress"
@@ -170,4 +173,153 @@ func sendRequest(client *http.Client, name string, requestTimeout time.Duration)
 	defer resp.Body.Close()
 
 	return resp.StatusCode, nil
+}
+
+func TestGracefulShutdownWebSocket(t *testing.T) {
+	gatewayNs := kourierGatewayNamespace
+	if gatewayNsOverride := os.Getenv("GATEWAY_NAMESPACE_OVERRIDE"); gatewayNsOverride != "" {
+		gatewayNs = gatewayNsOverride
+	}
+
+	drainTimeSeconds := os.Getenv("DRAIN_TIME_SECONDS")
+	if drainTimeSeconds == "" {
+		t.Fatal("DRAIN_TIME_SECONDS environment variable must be set")
+	}
+	drainTime, err := time.ParseDuration(drainTimeSeconds + "s")
+	if err != nil {
+		t.Fatal("DRAIN_TIME_SECONDS is an invalid duration:", err)
+	}
+
+	clients := test.Setup(t)
+	ctx := context.Background()
+
+	// Ensure a ready, non-terminating gateway pod exists (e.g. right after TestGracefulShutdown).
+	if err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
+		pods, err := clients.KubeClient.CoreV1().Pods(gatewayNs).List(ctx, metav1.ListOptions{
+			LabelSelector: kourierGatewayLabel,
+		})
+		if err != nil {
+			return false, err
+		}
+		for _, p := range pods.Items {
+			if p.DeletionTimestamp != nil {
+				continue
+			}
+			for _, c := range p.Status.Conditions {
+				if c.Type == "Ready" && c.Status == "True" {
+					return true, nil
+				}
+			}
+		}
+		return false, nil
+	}); err != nil {
+		t.Fatal("Timed out waiting for ready gateway pod:", err)
+	}
+
+	const suffix = "- pong"
+	name, port, _ := ingress.CreateWebsocketService(ctx, t, clients, suffix)
+	domain := name + ".example.com"
+
+	ing, _, _ := ingress.CreateIngressReady(ctx, t, clients, v1alpha1.IngressSpec{
+		Rules: []v1alpha1.IngressRule{{
+			Hosts:      []string{domain},
+			Visibility: v1alpha1.IngressVisibilityExternalIP,
+			HTTP: &v1alpha1.HTTPIngressRuleValue{
+				Paths: []v1alpha1.HTTPIngressPath{{
+					Splits: []v1alpha1.IngressBackendSplit{{
+						IngressBackend: v1alpha1.IngressBackend{
+							ServiceName:      name,
+							ServiceNamespace: test.ServingNamespace,
+							ServicePort:      intstr.FromInt(port),
+						},
+					}},
+				}},
+			},
+		}},
+	})
+
+	dialer := websocket.Dialer{
+		NetDialContext:   ingress.CreateDialContext(ctx, t, ing, clients),
+		Proxy:            http.ProxyFromEnvironment,
+		HandshakeTimeout: 30 * time.Second,
+	}
+	u := url.URL{Scheme: "ws", Host: domain, Path: "/"}
+	conn, resp, err := dialer.Dial(u.String(), http.Header{"Host": {domain}})
+	if resp != nil && resp.Body != nil {
+		defer resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatal("Failed to dial WebSocket:", err)
+	}
+	defer conn.Close()
+
+	echo := func(msg string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		_ = conn.SetWriteDeadline(deadline)
+		_ = conn.SetReadDeadline(deadline)
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(msg)); err != nil {
+			t.Fatalf("WebSocket write failed: %v", err)
+		}
+		mt, got, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("WebSocket read failed: %v", err)
+		}
+		want := msg + " " + suffix
+		if mt != websocket.TextMessage || string(got) != want {
+			t.Fatalf("WebSocket echo = (%d, %q), want (%d, %q)", mt, got, websocket.TextMessage, want)
+		}
+	}
+
+	echo("before-delete")
+
+	// Delete all current gateway pods while the WebSocket is active.
+	gatewayPods, err := clients.KubeClient.CoreV1().Pods(gatewayNs).List(ctx, metav1.ListOptions{
+		LabelSelector: kourierGatewayLabel,
+	})
+	if err != nil {
+		t.Fatal("Failed to list gateway pods:", err)
+	}
+	deletedPods := make([]string, 0, len(gatewayPods.Items))
+	for _, pod := range gatewayPods.Items {
+		if pod.DeletionTimestamp != nil {
+			continue
+		}
+		deletedPods = append(deletedPods, pod.Name)
+		if err := clients.KubeClient.CoreV1().Pods(gatewayNs).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+			t.Fatalf("Failed to delete gateway pod %s: %v", pod.Name, err)
+		}
+	}
+	if len(deletedPods) == 0 {
+		t.Fatal("No active gateway pods found to delete")
+	}
+	t.Logf("Deleted gateway pods %v; verifying WebSocket survives past DRAIN_TIME_SECONDS (%v)", deletedPods, drainTime)
+
+	// Keep exchanging messages past DRAIN_TIME_SECONDS (drainTime + 10s).
+	holdDuration := drainTime + 10*time.Second
+	start := time.Now()
+	for i := 0; time.Since(start) < holdDuration; i++ {
+		time.Sleep(time.Second)
+		echo(fmt.Sprintf("during-drain-%d", i))
+	}
+	t.Logf("WebSocket survived %v after gateway pod deletion (DRAIN_TIME_SECONDS=%v)", time.Since(start).Round(time.Millisecond), drainTime)
+
+	// Close the WebSocket and verify the terminating gateway pod exits promptly
+	// (well before MAX_DRAIN_TIME_SECONDS=60s).
+	closedAt := time.Now()
+	if err := conn.Close(); err != nil {
+		t.Fatalf("Failed to close WebSocket: %v", err)
+	}
+	for _, podName := range deletedPods {
+		if err := wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, 15*time.Second, true, func(ctx context.Context) (bool, error) {
+			_, err := clients.KubeClient.CoreV1().Pods(gatewayNs).Get(ctx, podName, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return true, nil
+			}
+			return false, err
+		}); err != nil {
+			t.Fatalf("Deleted gateway pod %s did not terminate promptly after WebSocket close: %v", podName, err)
+		}
+		t.Logf("Gateway pod %s terminated %v after WebSocket closed", podName, time.Since(closedAt).Round(time.Millisecond))
+	}
 }

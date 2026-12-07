@@ -312,7 +312,7 @@ go test -race -count=1 -timeout=10m -tags=e2e ./test/tracing/... \
 echo ">> Cleanup Tracing"
 kubectl delete -f test/config/tracing
 
-echo ">> Change DRAIN_TIME_SECONDS and terminationGracePeriodSeconds for graceful shutdown tests"
+echo ">> Change DRAIN_TIME_SECONDS for graceful shutdown tests"
 kubectl -n "${KOURIER_GATEWAY_NAMESPACE}" patch deployment/3scale-kourier-gateway -p '{
   "spec": {
     "template": {
@@ -327,8 +327,7 @@ kubectl -n "${KOURIER_GATEWAY_NAMESPACE}" patch deployment/3scale-kourier-gatewa
               }
             ]
           }
-        ],
-        "terminationGracePeriodSeconds": 60
+        ]
       }
     }
   }
@@ -355,8 +354,7 @@ kubectl -n "${KOURIER_GATEWAY_NAMESPACE}" patch deployment/3scale-kourier-gatewa
               }
             ]
           }
-        ],
-        "terminationGracePeriodSeconds": null
+        ]
       }
     }
   }
