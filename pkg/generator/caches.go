@@ -19,6 +19,7 @@ package generator
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 
 	v3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
@@ -133,7 +134,22 @@ func (caches *Caches) ToEnvoySnapshot(ctx context.Context) (*cache.Snapshot, err
 	localSNIs := sniMatches{}
 	externalSNIs := sniMatches{}
 
-	for _, translatedIngress := range caches.translatedIngresses {
+	// Iterate in a stable order: Go map iteration is random, and a different
+	// virtual host order changes the RouteConfiguration, making Envoy rebuild
+	// the whole route table on every snapshot, even endpoint-only ones.
+	keys := make([]types.NamespacedName, 0, len(caches.translatedIngresses))
+	for key := range caches.translatedIngresses {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].Namespace != keys[j].Namespace {
+			return keys[i].Namespace < keys[j].Namespace
+		}
+		return keys[i].Name < keys[j].Name
+	})
+
+	for _, key := range keys {
+		translatedIngress := caches.translatedIngresses[key]
 		localVHosts = append(localVHosts, translatedIngress.localVirtualHosts...)
 		localTLSVHosts = append(localTLSVHosts, translatedIngress.localTLSVirtualHosts...)
 		externalVHosts = append(externalVHosts, translatedIngress.externalVirtualHosts...)

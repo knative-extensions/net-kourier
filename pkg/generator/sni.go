@@ -17,6 +17,8 @@ limitations under the License.
 package generator
 
 import (
+	"sort"
+
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	envoy "knative.dev/net-kourier/pkg/envoy/api"
@@ -62,8 +64,19 @@ func (s sniMatches) list() []*envoy.SNIMatch {
 	}
 
 	matches := make([]*envoy.SNIMatch, 0, len(s))
-	for _, match := range s {
-		matches = append(matches, match.sniMatch)
+	keys := make([]types.NamespacedName, 0, len(s))
+	for key := range s {
+		keys = append(keys, key)
+	}
+	// Stable order, so the listener's filter chains don't change between snapshots.
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].Namespace != keys[j].Namespace {
+			return keys[i].Namespace < keys[j].Namespace
+		}
+		return keys[i].Name < keys[j].Name
+	})
+	for _, key := range keys {
+		matches = append(matches, s[key].sniMatch)
 	}
 	return matches
 }

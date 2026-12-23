@@ -18,6 +18,7 @@ package generator
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"testing"
 
@@ -578,4 +579,46 @@ func getVHostsNames(routeConfigs []*route.RouteConfiguration) []string {
 	}
 
 	return res
+}
+
+// TestToEnvoySnapshotIsDeterministic checks that the same cache contents always
+// produce the same routes and listeners. Envoy rebuilds a route table or listener
+// whenever its content changes, so a random order (from map iteration) would make
+// every snapshot, including endpoint-only ones, rebuild all of them.
+func TestToEnvoySnapshotIsDeterministic(t *testing.T) {
+	kubeClient := fake.Clientset{}
+	ctx := config.ToContext(context.Background(), config.FromContextOrDefaults(context.Background()))
+
+	caches, err := NewCaches(ctx, &kubeClient)
+	assert.NilError(t, err)
+
+	for i := range 20 {
+		name := fmt.Sprintf("ingress_%d", i)
+		host := fmt.Sprintf("host-%d.example.com", i)
+		err := caches.addTranslatedIngress(&translatedIngress{
+			name:                    types.NamespacedName{Namespace: "ns", Name: name},
+			clusters:                []*v3.Cluster{{Name: "cluster_for_" + name}},
+			externalVirtualHosts:    []*route.VirtualHost{{Name: "external_" + name, Domains: []string{host}}},
+			externalTLSVirtualHosts: []*route.VirtualHost{{Name: "external_tls_" + name, Domains: []string{host}}},
+			localVirtualHosts:       []*route.VirtualHost{{Name: "local_" + name, Domains: []string{host}}},
+			externalSNIMatches: []*envoy.SNIMatch{{
+				Hosts:            []string{host},
+				CertSource:       types.NamespacedName{Namespace: "secretns", Name: "secret_" + name},
+				CertificateChain: secretCert,
+				PrivateKey:       privateKey,
+			}},
+		})
+		assert.NilError(t, err)
+	}
+
+	first, err := caches.ToEnvoySnapshot(ctx)
+	assert.NilError(t, err)
+
+	for range 10 {
+		snapshot, err := caches.ToEnvoySnapshot(ctx)
+		assert.NilError(t, err)
+
+		assert.DeepEqual(t, first.GetResources(resource.RouteType), snapshot.GetResources(resource.RouteType), protocmp.Transform())
+		assert.DeepEqual(t, first.GetResources(resource.ListenerType), snapshot.GetResources(resource.ListenerType), protocmp.Transform())
+	}
 }

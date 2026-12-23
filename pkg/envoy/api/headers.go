@@ -17,6 +17,8 @@ limitations under the License.
 package envoy
 
 import (
+	"sort"
+
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 )
 
@@ -27,7 +29,15 @@ func headersToAdd(headers map[string]string) []*core.HeaderValueOption {
 	}
 
 	res := make([]*core.HeaderValueOption, 0, len(headers))
-	for headerName, headerVal := range headers {
+	// Stable order: map iteration is random, and a different order changes the
+	// route config and makes Envoy rebuild the whole route table.
+	names := make([]string, 0, len(headers))
+	for headerName := range headers {
+		names = append(names, headerName)
+	}
+	sort.Strings(names)
+	for _, headerName := range names {
+		headerVal := headers[headerName]
 		res = append(res, &core.HeaderValueOption{
 			Header: &core.HeaderValue{
 				Key:   headerName,

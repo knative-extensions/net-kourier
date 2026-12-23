@@ -17,7 +17,6 @@ limitations under the License.
 package envoy
 
 import (
-	"sort"
 	"testing"
 
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -44,16 +43,17 @@ func TestHeadersToAdd(t *testing.T) {
 			"foo": "bar",
 			"baz": "lol",
 		},
+		// Sorted by header name, so the generated config is stable.
 		out: []*core.HeaderValueOption{{
 			Header: &core.HeaderValue{
-				Key:   "foo",
-				Value: "bar",
+				Key:   "baz",
+				Value: "lol",
 			},
 			AppendAction: core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 		}, {
 			Header: &core.HeaderValue{
-				Key:   "baz",
-				Value: "lol",
+				Key:   "foo",
+				Value: "bar",
 			},
 			AppendAction: core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 		}},
@@ -61,16 +61,11 @@ func TestHeadersToAdd(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got := headersToAdd(test.in)
-
-			sort.Slice(test.out, func(i, j int) bool {
-				return test.out[i].Header.Key < test.out[j].Header.Key
-			})
-			sort.Slice(got, func(i, j int) bool {
-				return got[i].Header.Key < got[j].Header.Key
-			})
-
-			assert.DeepEqual(t, got, test.out, protocmp.Transform())
+			// Repeat to catch a random (map) order.
+			for range 10 {
+				got := headersToAdd(test.in)
+				assert.DeepEqual(t, got, test.out, protocmp.Transform())
+			}
 		})
 	}
 }

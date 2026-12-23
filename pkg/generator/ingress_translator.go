@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -535,7 +536,13 @@ func trackService(t tracker.Interface, svcNs, svcName string, ingress *v1alpha1.
 func matchHeadersFromHTTPPath(httpPath v1alpha1.HTTPIngressPath) []*route.HeaderMatcher {
 	matchHeaders := make([]*route.HeaderMatcher, 0, len(httpPath.Headers))
 
-	for header, matchType := range httpPath.Headers {
+	headers := make([]string, 0, len(httpPath.Headers))
+	for header := range httpPath.Headers {
+		headers = append(headers, header)
+	}
+	sort.Strings(headers)
+	for _, header := range headers {
+		matchType := httpPath.Headers[header]
 		matchHeader := &route.HeaderMatcher{
 			Name: header,
 		}

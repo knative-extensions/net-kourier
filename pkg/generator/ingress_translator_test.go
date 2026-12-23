@@ -2593,3 +2593,34 @@ func TestTranslateIngressWithMixedVisibility(t *testing.T) {
 		t.Errorf("Expected 1 route in external VirtualHost (only /public), got %d", externalRouteCount)
 	}
 }
+
+func TestMatchHeadersFromHTTPPathIsSorted(t *testing.T) {
+	httpPath := v1alpha1.HTTPIngressPath{
+		Headers: map[string]v1alpha1.HeaderMatch{
+			"K-Header-C": {Exact: "c"},
+			"K-Header-A": {Exact: "a"},
+			"K-Header-B": {Exact: "b"},
+		},
+	}
+
+	exact := func(name, value string) *route.HeaderMatcher {
+		return &route.HeaderMatcher{
+			Name: name,
+			HeaderMatchSpecifier: &route.HeaderMatcher_StringMatch{
+				StringMatch: &envoymatcherv3.StringMatcher{
+					MatchPattern: &envoymatcherv3.StringMatcher_Exact{Exact: value},
+				},
+			},
+		}
+	}
+	want := []*route.HeaderMatcher{
+		exact("K-Header-A", "a"),
+		exact("K-Header-B", "b"),
+		exact("K-Header-C", "c"),
+	}
+
+	// Repeat to catch a random (map) order.
+	for range 10 {
+		assert.DeepEqual(t, matchHeadersFromHTTPPath(httpPath), want, protocmp.Transform())
+	}
+}
